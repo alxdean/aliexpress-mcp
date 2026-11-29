@@ -1,0 +1,3 @@
+FROM aliexpress-mcp:chromium-local
+COPY --chmod=755 chromium-userns /usr/local/bin/chromium-userns
+ENV AE_CHROME_BINARY=/usr/local/bin/chromium-userns

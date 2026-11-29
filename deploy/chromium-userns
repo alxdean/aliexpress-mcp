@@ -1,0 +1,3 @@
+#!/bin/sh
+# Use Chromium's user-namespace sandbox, not its setuid helper.
+exec /usr/bin/chromium --disable-setuid-sandbox "$@"
