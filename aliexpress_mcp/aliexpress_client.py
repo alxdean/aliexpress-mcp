@@ -15,7 +15,7 @@ mechanisms (ported from Averyy/fetchaller-mcp, MIT):
      ``_m_h5_tk`` token the site hands out on a deliberately unsigned request,
      plus an MD5 signature ``MD5(token & timestamp & appKey & data)``.
 
-  2. An **Obscura browser** that loads the product page and calls its native
+  2. A **system Chrome/Chromium browser** that loads the product page and calls its native
      MTop SDK with the observed request parameters. See ``browser.py``.
 
   3. An **SSR composite fallback** for when the browser is unavailable. See
@@ -47,7 +47,7 @@ shape, the MTop signing scheme, or start returning anti-bot (``x5sec`` /
 failures degrade to a clear, partial answer rather than a crash.
 
 TLS fingerprinting via ``curl_cffi`` keeps ordinary search HTTP-first. Browser
-fallback uses a private Obscura service rather than downloading Chromium.
+fallback launches an installed system Chrome/Chromium without automatic downloads.
 
 Market defaults to Germany / EUR / de_DE; override via ``AE_REGION`` /
 ``AE_CURRENCY`` / ``AE_LOCALE``.

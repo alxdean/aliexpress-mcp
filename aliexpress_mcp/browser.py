@@ -1,4 +1,4 @@
-"""Serial browser transport using a private, worker-owned Obscura CDP service.
+"""Serial browser transport using worker-owned system Chrome/Chromium.
 
 Search remains HTTP-first. Product detail loads the real market page, then
 asks its native MTop SDK for JSON using the page's observed request parameters.
@@ -8,20 +8,15 @@ Every lookup gets a fresh market context on the existing single-worker executor.
 
 from __future__ import annotations
 
-import atexit
-import json
 import logging
 import os
 import random
-import signal
-import socket
-import subprocess
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, build_opener
 
 log = logging.getLogger("aliexpress-mcp")
 
@@ -53,77 +48,43 @@ class BrowserBlocked(RuntimeError):
     """
 
 
-def _stop_service() -> None:
-    """Reap the CLI and all workers, including children of an exited CLI."""
-    process = _state.pop("service", None)
-    if process is None:
-        return
-    try:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
-    finally:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-
-
 def _start() -> tuple[Any, Any]:
-    """Start loopback-only Obscura and connect ordinary Playwright over CDP."""
+    """Launch an installed system browser; never download or attach to one."""
     try:
         from playwright.sync_api import sync_playwright
-    except ImportError as exc:  # pragma: no cover - depends on the image build
+    except ImportError as exc:  # pragma: no cover - depends on installation
         raise BrowserUnavailable("Playwright is not installed") from exc
 
+    configured = os.getenv("AE_CHROME_BINARY")
+    candidates = (configured,) if configured else (
+        "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+    )
+    executable = next((path for name in candidates if (path := shutil.which(name))), None)
+    if executable is None:
+        raise BrowserUnavailable(
+            "Install system Chrome/Chromium and set AE_CHROME_BINARY to its executable; "
+            "automatic browser downloads are disabled"
+        )
+    sandbox = os.getenv("AE_CHROME_SANDBOX", "true").lower()
+    if sandbox not in {"true", "1", "yes", "false", "0", "no"}:
+        raise BrowserUnavailable("AE_CHROME_SANDBOX must be true or false")
+    proxy = os.getenv("AE_PROXY_SERVER")
+    options = {"proxy": {"server": proxy}} if proxy else {}
     pw = None
     try:
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
-        env = os.environ.copy()
-        env["OBSCURA_NAV_TIMEOUT_MS"] = str(BROWSER_TIMEOUT_MS)
-        # Do not forward provider console output: it can contain tokens/URLs.
-        process = subprocess.Popen(
-            [os.getenv("AE_OBSCURA_BINARY", "/opt/obscura/obscura"),
-             "serve", "--host", "127.0.0.1", "--port", str(port),
-             "--max-connections", "6", "--stealth"],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        _state["service"] = process
-        endpoint = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 30
-        opener = build_opener(ProxyHandler({}))
-        while True:
-            if _shutting_down.is_set():
-                raise BrowserUnavailable("Obscura is shutting down")
-            if process.poll() is not None:
-                raise BrowserUnavailable(f"Obscura exited during startup (status {process.returncode})")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BrowserUnavailable("Obscura CDP startup exceeded 30 seconds")
-            try:
-                with opener.open(f"{endpoint}/json/version", timeout=min(1, remaining)) as response:
-                    ready = bool(json.load(response).get("webSocketDebuggerUrl"))
-                if ready:
-                    break
-            except (OSError, ValueError):
-                pass
-            time.sleep(min(0.1, remaining))
         pw = sync_playwright().start()
-        browser = pw.chromium.connect_over_cdp(
-            endpoint, timeout=max(1, int((deadline - time.monotonic()) * 1000)),
+        browser = pw.chromium.launch(
+            executable_path=executable,
+            headless=True,
+            chromium_sandbox=sandbox in {"true", "1", "yes"},
+            **options,
+            env={key: os.environ[key] for key in (
+                "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "DISPLAY",
+                "XDG_RUNTIME_DIR", "SYSTEMROOT",
+            ) if key in os.environ},
         )
         return pw, browser
     except Exception as exc:
-        _stop_service()
         if pw is not None:
             try:
                 pw.stop()
@@ -131,7 +92,7 @@ def _start() -> tuple[Any, Any]:
                 pass
         if isinstance(exc, BrowserUnavailable):
             raise
-        raise BrowserUnavailable(f"Obscura startup failed ({type(exc).__name__})") from None
+        raise BrowserUnavailable(f"System Chrome/Chromium startup failed ({type(exc).__name__})") from None
 
 
 def _context(browser: Any) -> Any:
@@ -154,25 +115,32 @@ def _context(browser: Any) -> Any:
             "height": int(os.getenv("AE_VIEWPORT_HEIGHT", "900")),
         },
     )
-    ctx.add_cookies([{
-        "name": "aep_usuc_f",
-        # Same cookie the direct HTTP transport sends (aliexpress_client owns
-        # it, AE_USUC_COOKIE overrides it for both), so the two transports
-        # always agree on region / currency / locale. Late import: the client
-        # imports this module, so a module-level import would be circular.
-        "value": _usuc_cookie(),
-        "domain": ".aliexpress.com",
-        "path": "/",
-    }])
-    locale = aliexpress_client.LOCALE.replace("_", "-")
-    language = locale.split("-", 1)[0]
-    accept_language = f"{locale},{language};q=0.9" if locale != language else language
-    # CDP extra headers do not reach Obscura's stealth HTTP client; routing does.
-    ctx.route("**/*", lambda route: route.continue_(
-        headers=dict(route.request.headers) | {"accept-language": accept_language},
-    ))
-    ctx.set_default_timeout(BROWSER_TIMEOUT_MS)
-    return ctx
+    try:
+        ctx.add_cookies([{
+            "name": "aep_usuc_f",
+            # Same cookie the direct HTTP transport sends (aliexpress_client owns
+            # it, AE_USUC_COOKIE overrides it for both), so the two transports
+            # always agree on region / currency / locale. Late import: the client
+            # imports this module, so a module-level import would be circular.
+            "value": _usuc_cookie(),
+            "domain": ".aliexpress.com",
+            "path": "/",
+        }])
+        locale = aliexpress_client.LOCALE.replace("_", "-")
+        language = locale.split("-", 1)[0]
+        accept_language = f"{locale},{language};q=0.9" if locale != language else language
+        # Apply the market language consistently to every request.
+        ctx.route("**/*", lambda route: route.continue_(
+            headers=dict(route.request.headers) | {"accept-language": accept_language},
+        ))
+        ctx.set_default_timeout(BROWSER_TIMEOUT_MS)
+        return ctx
+    except Exception:
+        try:
+            ctx.close()
+        except Exception:  # noqa: BLE001 - preserve initialization failure
+            pass
+        raise
 
 
 def _usuc_cookie() -> str:
@@ -183,22 +151,21 @@ def _usuc_cookie() -> str:
 
 
 def _ensure() -> Any:
-    """Lazily start Obscura; return the browser. Worker thread only."""
+    """Lazily launch system Chrome/Chromium; return the browser. Worker thread only."""
     if _shutting_down.is_set():
-        raise BrowserUnavailable("Obscura is shutting down")
+        raise BrowserUnavailable("Browser transport is shutting down")
     if "browser" in _state:
-        if _state["browser"].is_connected() and _state["service"].poll() is None:
+        if _state["browser"].is_connected():
             return _state["browser"]
         _teardown()
     pw, browser_obj = _start()
     _state["pw"], _state["browser"] = pw, browser_obj
-    log.info("browser transport started (Obscura stealth, loopback CDP)")
+    log.info("browser transport started (system Chrome/Chromium)")
     return browser_obj
 
 
 def _teardown() -> None:
     """Drop everything so the next call starts clean. Worker thread only."""
-    _stop_service()
     for key in ("browser", "pw"):
         obj = _state.pop(key, None)
         if obj is None:
@@ -386,8 +353,9 @@ def _fetch_search(url: str) -> Optional[str]:
     raises ``BrowserBlocked`` rather than retrying.
     """
     ctx = _context(_ensure())
-    page = ctx.new_page()
+    page = None
     try:
+        page = ctx.new_page()
         response = page.goto(url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS)
         if _response_status(response) == 429:
             raise BrowserBlocked("search page returned HTTP 429 (rate limited)")
@@ -397,10 +365,11 @@ def _fetch_search(url: str) -> Optional[str]:
         return html
     finally:
         for obj in (page, ctx):
-            try:
-                obj.close()
-            except Exception:  # noqa: BLE001
-                pass
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def fetch_search_html(url: str) -> Optional[str]:
@@ -417,19 +386,10 @@ def fetch_search_html(url: str) -> Optional[str]:
 
 
 def shutdown() -> None:
-    """Stop accepting browser work and reap the service on clean process exit."""
+    """Disable restarts and close owned Playwright objects on their worker."""
     _shutting_down.set()
-    # Kill the owned group before queueing behind an in-flight Playwright call.
-    # Waiting for that call first can outlast a service manager's TERM grace.
-    _stop_service()
     with _state_lock:
         try:
             _executor.submit(_teardown).result(timeout=30)
-        except Exception:  # noqa: BLE001 - still kill the service if worker is stuck
-            pass
-        finally:
-            _stop_service()
-
-
-# The executor is already joined when atexit runs; only process cleanup belongs here.
-atexit.register(_stop_service)
+        except Exception:  # noqa: BLE001 - supervisor must reap a stuck worker
+            log.warning("browser shutdown did not complete within its cleanup budget")

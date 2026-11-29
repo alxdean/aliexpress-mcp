@@ -465,7 +465,7 @@ def test_native_sdk_failure_cannot_masquerade_as_full_detail(monkeypatch, item_p
 
 def test_browser_transport_is_disabled_by_env(monkeypatch):
     monkeypatch.setattr(ac.browser, "BROWSER_ENABLED", False)
-    # Must not start Obscura when switched off.
+    # Must not start the browser when switched off.
     assert ac.browser.fetch_pdp_payload(PID) is None
 
 

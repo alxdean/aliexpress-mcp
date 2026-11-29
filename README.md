@@ -9,9 +9,9 @@ the aliexpress.com web frontend does:
 - **Search** — fetches the server-rendered search page
   (`/w/wholesale-<query>.html`) and pulls the product list out of the
   `_init_data_` JSON the page embeds for its own hydration. On an anti-bot
-  (TMD) punish page it falls back to loading the same URL in Obscura.
+  (TMD) punish page it falls back to loading the same URL in system Chrome/Chromium.
 - **Product detail** — tries AliExpress's internal **MTop** API
-  (`acs.aliexpress.com`) first. When gated, Obscura loads the market's product
+  (`acs.aliexpress.com`) first. When gated, Chrome/Chromium loads the market's product
   page and calls its native MTop SDK with the observed `api`, `v`, `appKey`
   and `data`, requesting credentialed JSON instead of automatic JSONP.
   The provider SDK retains signing and token refresh. See
@@ -20,10 +20,9 @@ the aliexpress.com web frontend does:
 TLS fingerprinting via [`curl_cffi`](https://github.com/lexiforest/curl_cffi)
 (Chrome impersonation) is usually enough for search, which tries a plain HTTP
 call first. Browser fallback uses ordinary
-[Playwright](https://playwright.dev/python/) over a private loopback CDP service
-owned by the serial worker, running
-[Obscura v0.2.6](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.2.6)
-with rendering and stealth enabled. No Chromium download, Xvfb or public CDP port.
+[Playwright](https://playwright.dev/python/) to launch an installed system
+Chrome/Chromium in headless mode, owned by the serial worker. No automatic
+browser download, personal browser attachment, persistent profile or CDP service.
 
 It is **read-only**: it searches and reads listings, it cannot buy.
 
@@ -46,39 +45,53 @@ AliExpress can gate direct MTop calls with `FAIL_SYS_USER_VALIDATE` /
 | # | Transport | Result |
 |---|---|---|
 | 1 | Direct MTop over HTTP | Tried outside the existing anti-bot cooldown |
-| 2 | **Obscura** — load the page and request JSON through its native MTop SDK | Full record, `source: "browser"`, `partial: false` |
+| 2 | **Chrome/Chromium** — load the page and request JSON through its native MTop SDK | Full record, `source: "browser"`, `partial: false` |
 | 3 | SSR composite — product page + search results | Explicitly partial, `source: "ssr+search"`, `partial: true` |
 
 The browser uses only parameters from the real first-party PDP request, not a
-custom signer, copied token or fabricated API request. JSON avoids Obscura's
-cross-origin dynamic-script credential limitation while preserving the site's
-SDK bootstrap and refresh behavior. Only an explicit MTop `SUCCESS` reaches
+custom signer, copied token or fabricated API request. JSON requests preserve
+the site's SDK bootstrap and refresh behavior. Only an explicit MTop `SUCCESS` reaches
 the unchanged rich-product parser; SDK errors and timeouts retain the existing
 fallback semantics.
 
 Each attempt uses a fresh context with the configured locale, timezone,
 viewport and shared `aep_usuc_f` market cookie. Routed `Accept-Language` headers
-also reach Obscura's stealth HTTP client. Navigation, request observation and
+apply the market language to browser requests. Navigation, request observation and
 SDK completion share one per-attempt deadline. Existing bounded attempts and
 backoff remain; clear punish pages and HTTP 429 stop immediately.
 
-The Docker image verifies the official render-enabled stealth archive's SHA-256
-before installing both CLI and worker binaries (Linux amd64/arm64). The worker
-starts CDP on an ephemeral loopback port with a 30-second startup limit, reaps
-its entire process group on restart/shutdown and suppresses provider console
-output, which can contain credentials. Native runtime requirements are CA
-certificates, libstdc++ and glibc 2.34 (amd64) / 2.35 (arm64); Debian bookworm supplies these.
+The Docker image uses a single `python:3.13-slim-trixie` stage with Debian's
+`chromium` and `chromium-sandbox` packages and runs as non-root UID 10001.
+Local installs must install Chrome/Chromium through a trusted system package
+manager. Set `AE_CHROME_BINARY` to the executable, or leave it unset to discover
+`chromium`, `chromium-browser`, `google-chrome` or `google-chrome-stable` on PATH.
+An explicitly configured but missing binary fails rather than silently falling
+back or downloading another browser.
 
-The CLI entrypoint handles SIGTERM for both HTTP and stdio, including Uvicorn's
-captured-signal re-raise. Shutdown first disables restarts and stops the owned
-process group (TERM, then KILL within three seconds), before draining the
-browser worker. Signal handlers are installed only while `server.main()` runs
-and restored afterward; embedding callers must explicitly call
-`browser.shutdown()`. An uncatchable SIGKILL still requires supervisor/cgroup
-cleanup.
+Chromium sandboxing is **enabled by default** (`AE_CHROME_SANDBOX=true`). Some
+container hosts restrict the namespaces required by Chromium's sandbox. Prefer
+configuring the host/container to support sandboxing; only in a separately
+isolated container, an operator may explicitly set `AE_CHROME_SANDBOX=false`.
+This disables a browser security boundary: non-root alone does not replace it.
+There is no automatic retry without the sandbox.
 
-For a local install, provision the same official binary pair together and set
-`AE_OBSCURA_BINARY` to the CLI path. The default is `/opt/obscura/obscura`.
+Each lookup gets a new ephemeral context; no personal profile or saved cookies
+are loaded. The browser child receives only PATH, HOME, LANG, LC_ALL, TMPDIR,
+DISPLAY, XDG_RUNTIME_DIR and SYSTEMROOT (when present), not arbitrary parent
+secrets. Use an isolated HOME and never mount personal browser data or secrets.
+The Playwright driver itself still starts inside the application's environment.
+
+`AE_PROXY_SERVER=http://egress-proxy:3128` optionally configures the browser
+proxy. Set `HTTPS_PROXY` (and `HTTP_PROXY` if needed) separately for direct
+`curl_cffi` requests. A proxy setting alone is not an egress security boundary:
+use network isolation/firewall policy to deny direct access and a restrictive
+proxy to deny internal/private destinations, including redirects/subresources.
+
+The CLI entrypoint handles SIGTERM for both HTTP and stdio. Shutdown disables
+restarts and queues browser close and Playwright stop on their owning worker,
+waiting up to 30 seconds. Signal handlers are scoped to `server.main()`;
+embedding callers must explicitly call `browser.shutdown()`. A stuck worker or
+uncatchable SIGKILL requires supervisor/cgroup cleanup.
 
 ## Market (Germany / EUR by default)
 
@@ -95,8 +108,10 @@ vars (defaults in **bold**):
 | `AE_BROWSER_ENABLED` | **`true`** | Browser transport for product detail (0.3.0+). Set `false` to run browser-less; detail then degrades to the partial `ssr+search` record. |
 | `AE_BROWSER_ATTEMPTS` | **`3`** | Attempts per lookup, each in a fresh context. AliExpress challenges a proportion of loads; a retry usually clears it. |
 | `AE_BROWSER_RETRY_DELAY_S` | **`1.5`** | Pause between attempts. Retrying instantly is what the anti-bot watches for. |
-| `AE_BROWSER_TIMEOUT_MS` | **`45000`** | Per-attempt navigation + SDK wall-clock budget; also sets Obscura's navigation deadline. |
-| `AE_OBSCURA_BINARY` | **`/opt/obscura/obscura`** | Official render-enabled stealth CLI, alongside its `obscura-worker` binary. |
+| `AE_BROWSER_TIMEOUT_MS` | **`45000`** | Per-attempt navigation + SDK wall-clock budget. |
+| `AE_CHROME_BINARY` | **auto-discover on PATH** | Installed system Chrome/Chromium executable (Docker: `/usr/bin/chromium`). No downloads. |
+| `AE_CHROME_SANDBOX` | **`true`** | Enable Chromium sandboxing; explicit `false` weakens isolation (container tradeoff above). |
+| `AE_PROXY_SERVER` | **unset** | Optional Playwright browser proxy URL; configure `HTTPS_PROXY` separately for direct HTTP requests. |
 | `AE_TIMEZONE` | **`Europe/Berlin`** | Timezone the browser context impersonates; tune it when targeting a non-German market. |
 | `AE_VIEWPORT_WIDTH` | **`1440`** | Browser viewport width. |
 | `AE_VIEWPORT_HEIGHT` | **`900`** | Browser viewport height. |
